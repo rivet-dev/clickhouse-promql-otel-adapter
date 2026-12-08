@@ -7,6 +7,8 @@
 //! `{query_from:UInt32}` and `{step:UInt32}`.
 use promql_parser::label::{MatchOp, Matcher};
 
+use std::time::Duration;
+
 use super::AggregateFunction;
 
 /// The most series one leaf may return before the statement fails.
@@ -33,11 +35,8 @@ const UNION_SERIES: &str = "cityHash64(SourceTable, ResourceAttributes['service.
 const PREVIOUS: &str =
     "OVER (PARTITION BY series ORDER BY TimeUnix ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)";
 
-const STEP_BEFORE: &str =
-    "OVER (PARTITION BY series ORDER BY t ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)";
-
-const BOUNDED_STEP_BEFORE: &str =
-    "OVER (PARTITION BY series, bounds ORDER BY t ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)";
+const PREVIOUS_WITH_BOUNDS: &str =
+    "OVER (PARTITION BY series, bounds ORDER BY TimeUnix ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)";
 
 /// A series' Prometheus labels, for a row grouped by series: `job` and
 /// `instance` from the resource, then the attributes, without empty values.
@@ -47,6 +46,8 @@ const STEP_LABELS: &str = "mapFilter((k, v) -> v != '', mapUpdate(map('job', any
 /// before it starts a new series and adds no growth, so a step's value never
 /// depends on how far back the query reads.
 const LOOKBACK_SECONDS: u32 = 300;
+const SAMPLE_NANOS: &str = "toUnixTimestamp64Nano(toDateTime64(TimeUnix, 9))";
+const PREVIOUS_NANOS: &str = "toUnixTimestamp64Nano(toDateTime64(before_at, 9))";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Table {
@@ -91,7 +92,9 @@ pub enum Reading {
         per_second: bool,
     },
     /// The reset-aware growth of every histogram bucket.
-    Buckets,
+    Buckets {
+        per_second: bool,
+    },
 }
 
 /// A source's sample column. Bucket readings ignore it and read
@@ -167,6 +170,7 @@ pub fn leaf(
     metric: &str,
     reading: Reading,
     grouping: Option<&Grouping>,
+    fixed_range: Option<Duration>,
 ) -> String {
     // A `Last` reading needs the markers to see that its step ends stale.
     let markers = match reading {
@@ -178,7 +182,13 @@ pub fn leaf(
             format!(
                 "{}\n\tWHERE {}",
                 source.table.name(),
-                scope(&source.names, &source.column, matchers, markers)
+                scope(
+                    &source.names,
+                    &source.column,
+                    matchers,
+                    markers,
+                    fixed_range
+                )
             ),
             SERIES,
             source.column.clone(),
@@ -195,7 +205,7 @@ pub fn leaf(
                         "SELECT {} AS SourceTable, ResourceAttributes, Attributes, TimeUnix, Flags, {value}\n\t\tFROM {}\n\t\tWHERE {}",
                         quote(source.table.name()),
                         source.table.name(),
-                        scope(&source.names, &source.column, matchers, markers)
+                        scope(&source.names, &source.column, matchers, markers, fixed_range)
                             .replace("\n\t\t", "\n\t\t\t")
                     )
                 })
@@ -218,9 +228,12 @@ pub fn leaf(
             group_labels(&grouping.by, metric)
         }
     };
-    let rows = indent(&series_rows(&source, series, &column, reading, &labels), 1);
+    let rows = indent(
+        &series_rows(&source, series, &column, reading, &labels, fixed_range),
+        1,
+    );
     let columns = match reading {
-        Reading::Buckets => "counts, bounds",
+        Reading::Buckets { .. } => "counts, bounds",
         _ => "value",
     };
 
@@ -240,7 +253,7 @@ ORDER BY series, t"
         // Series whose bounds differ cannot be summed; the bounds most series
         // in the group share win. Counts and bounds come from one `argMax` so
         // a tie cannot pair one layout's counts with another's bounds.
-        Reading::Buckets => format!(
+        Reading::Buckets { .. } => format!(
             "SELECT t, labels, tupleElement(picked, 1) AS counts, tupleElement(picked, 2) AS bounds, {limit}
 FROM (
 	SELECT t, labels, argMax((counts, bounds), (members, bounds)) AS picked
@@ -287,13 +300,16 @@ fn series_rows(
     column: &Column,
     reading: Reading,
     labels: &str,
+    fixed_range: Option<Duration>,
 ) -> String {
     let mut having = "";
     let (inner, outer) = match reading {
         Reading::Growth { per_second } => {
-            return growth_rows(source, series, column, per_second, labels);
+            return growth_rows(source, series, column, per_second, labels, fixed_range);
         }
-        Reading::Buckets => return bucket_rows(source, series, labels),
+        Reading::Buckets { per_second } => {
+            return bucket_rows(source, series, labels, fixed_range, per_second);
+        }
         // A step whose latest row is a staleness marker has no sample, as
         // Prometheus drops a series at its marker.
         Reading::Last => {
@@ -326,58 +342,126 @@ GROUP BY t, series{having}"
     )
 }
 
-/// Reset-aware counter growth per step. Each series is first reduced to one
-/// row per step (first, last and peak sample), so the window that joins a
-/// step to the one before it runs over steps, not raw samples. Within a step,
-/// `last < peak` means the counter reset, and the growth is the rise to the
-/// peak plus everything after the reset; a second reset in one step, or a
-/// counter that passes its old peak again in the step it reset, is
-/// undercounted. Between steps the growth follows Prometheus: a decrease is a
-/// reset that counts the new value, and a gap past the lookback adds nothing.
+/// A sample contributes to the chart step that contains it, or to every
+/// evaluation window that contains it when the query specifies a range.
+fn counter_step(fixed_range: Option<Duration>) -> String {
+    let Some(window) = fixed_range else {
+        return BUCKET.to_owned();
+    };
+    let nanos = window.as_nanos();
+    format!(
+        "toUInt32(arrayJoin(range(toUInt64(greatest({BUCKET}, {{from:UInt32}})), least(toUInt64({{to:UInt32}}) + 1, toUInt64(intDiv({SAMPLE_NANOS} + {nanos} + 999999999, 1000000000))), toUInt64({{step:UInt32}}))))"
+    )
+}
+
+/// Both samples in an increment must be in the fixed window `(t - window, t]`.
+/// Dynamic chart buckets use the sample immediately before the boundary.
+fn counter_window_filter(fixed_range: Option<Duration>) -> String {
+    let mut filter = String::from("WHERE t >= {from:UInt32} AND t <= {to:UInt32}");
+    if let Some(window) = fixed_range {
+        let nanos = window.as_nanos();
+        filter.push_str(&format!(
+            "\n\tAND {PREVIOUS_NANOS} > toInt64(t) * 1000000000 - {nanos}
+\tAND before_at < TimeUnix"
+        ));
+    }
+    filter
+}
+
+fn observed_seconds() -> String {
+    format!("sum({SAMPLE_NANOS} - {PREVIOUS_NANOS}) / 1000000000")
+}
+
+/// The chart-step approximation starts over after a stale gap. A fixed
+/// range already limits the samples it includes to its own window.
+fn counter_delta(fixed_range: Option<Duration>, delta: &str, zero: &str) -> String {
+    if fixed_range.is_some() {
+        delta.to_owned()
+    } else {
+        format!("if(dateDiff('second', before_at, TimeUnix) > {LOOKBACK_SECONDS}, {zero}, {delta})")
+    }
+}
+
+/// Add each sample's reset-aware increment within its evaluation window.
+/// A reset contributes the new value.
 fn growth_rows(
     source: &str,
     series: &str,
     column: &Column,
     per_second: bool,
     labels: &str,
+    fixed_range: Option<Duration>,
 ) -> String {
     let step_labels = column.step_labels();
     let column = format!("toFloat64({})", column.expr());
-    let per_second = match per_second {
-        true => " / {step:UInt32}",
-        false => "",
+    let per_second = match (per_second, fixed_range) {
+        (true, Some(_)) => format!(" / ({})", observed_seconds()),
+        (true, None) => " / {step:UInt32}".to_owned(),
+        (false, _) => String::new(),
     };
+    let step = counter_step(fixed_range);
+    let filter = counter_window_filter(fixed_range);
+    let delta = counter_delta(
+        fixed_range,
+        "if(sample >= before, sample - before, sample)",
+        "0",
+    );
     format!(
-        "SELECT t, series, labels, (if(dateDiff('second', before_at, first_at) > {LOOKBACK_SECONDS}, 0, if(first >= before, first - before, first)) + if(last >= peak, last - first, peak - first + last)){per_second} AS value
+        "SELECT {step} AS t, series, {step_labels} AS all_labels, {labels} AS labels, sum({delta}){per_second} AS value
 FROM (
-	SELECT t, series, labels, first, last, peak, first_at, lagInFrame(last, 1, first) {STEP_BEFORE} AS before, lagInFrame(last_at, 1, first_at) {STEP_BEFORE} AS before_at
-	FROM (
-		SELECT {BUCKET} AS t, {series} AS series, {step_labels} AS all_labels, {labels} AS labels, argMin({column}, TimeUnix) AS first, argMax({column}, TimeUnix) AS last, max({column}) AS peak, min(TimeUnix) AS first_at, max(TimeUnix) AS last_at
-		FROM {source}
-		GROUP BY t, series
-	)
+\tSELECT {series} AS series, ResourceAttributes, Attributes, TimeUnix, {column} AS sample, lagInFrame(sample, 1, sample) {PREVIOUS} AS before, lagInFrame(TimeUnix, 1, TimeUnix) {PREVIOUS} AS before_at
+\tFROM {source}
 )
-WHERE t >= {{from:UInt32}} AND t <= {{to:UInt32}}",
-        source = indent(source, 2),
+{filter}
+GROUP BY t, series",
+        source = indent(source, 1),
     )
 }
 
-/// `growth_rows` for every histogram bucket. A series' steps are split by
-/// bounds, so a series whose buckets change starts over.
-fn bucket_rows(source: &str, series: &str, labels: &str) -> String {
-    format!(
-        "SELECT t, series, labels, arrayMap((between, within) -> between + within, if(dateDiff('second', before_at, first_at) > {LOOKBACK_SECONDS}, arrayMap(now -> toUInt64(0), first), if(arrayAll((now, was) -> now >= was, first, before), arrayMap((now, was) -> toUInt64(now - was), first, before), first)), arrayMap((start, top, end) -> toUInt64(if(end >= top, end - start, top - start + end)), first, peak, last)) AS counts, bounds
+/// Count each increment separately, restarting a series when its bounds change.
+fn bucket_rows(
+    source: &str,
+    series: &str,
+    labels: &str,
+    fixed_range: Option<Duration>,
+    per_second: bool,
+) -> String {
+    let step = counter_step(fixed_range);
+    let filter = counter_window_filter(fixed_range);
+    // Chart-step rates have a common divisor, which cancels out at the
+    // quantile. Fixed ranges can have different observed spans per series.
+    let normalize = per_second && fixed_range.is_some();
+    let duration = if normalize {
+        format!(", {} AS sample_seconds", observed_seconds())
+    } else {
+        String::new()
+    };
+    let delta = counter_delta(
+        fixed_range,
+        "if(arrayAll((now, was) -> now >= was, BucketCounts, before), arrayMap((now, was) -> toUInt64(now - was), BucketCounts, before), BucketCounts)",
+        "arrayMap(now -> toUInt64(0), BucketCounts)",
+    );
+    let rows = format!(
+        "SELECT {step} AS t, series, {STEP_LABELS} AS all_labels, {labels} AS labels, sumForEach({delta}) AS counts, bounds{duration}
 FROM (
-	SELECT t, series, labels, bounds, first, last, peak, first_at, lagInFrame(last, 1, first) {BOUNDED_STEP_BEFORE} AS before, lagInFrame(last_at, 1, first_at) {BOUNDED_STEP_BEFORE} AS before_at
-	FROM (
-		SELECT {BUCKET} AS t, {series} AS series, ExplicitBounds AS bounds, {STEP_LABELS} AS all_labels, {labels} AS labels, argMin(BucketCounts, TimeUnix) AS first, argMax(BucketCounts, TimeUnix) AS last, maxForEach(BucketCounts) AS peak, min(TimeUnix) AS first_at, max(TimeUnix) AS last_at
-		FROM {source}
-		GROUP BY t, series, bounds
-	)
+\tSELECT {series} AS series, ResourceAttributes, Attributes, TimeUnix, ExplicitBounds AS bounds, BucketCounts, lagInFrame(BucketCounts, 1, BucketCounts) {PREVIOUS_WITH_BOUNDS} AS before, lagInFrame(TimeUnix, 1, TimeUnix) {PREVIOUS_WITH_BOUNDS} AS before_at
+\tFROM {source}
 )
-WHERE t >= {{from:UInt32}} AND t <= {{to:UInt32}}",
-        source = indent(source, 2),
-    )
+{filter}
+GROUP BY t, series, bounds",
+        source = indent(source, 1),
+    );
+    if normalize {
+        format!(
+            "SELECT t, series, labels, arrayMap(n -> n / sample_seconds, counts) AS counts, bounds
+FROM (
+\t{}
+)",
+            indent(&rows, 1)
+        )
+    } else {
+        rows
+    }
 }
 
 fn indent(sql: &str, tabs: usize) -> String {
@@ -409,10 +493,23 @@ enum Markers {
 /// The only builder of a leaf's `WHERE`. The cluster predicate comes first
 /// and cannot be left out; it is also the sort key's first column, so it
 /// bounds the scan to the cluster's range.
-fn scope(names: &[String], column: &Column, matchers: &[Matcher], markers: Markers) -> String {
+fn scope(
+    names: &[String],
+    column: &Column,
+    matchers: &[Matcher],
+    markers: Markers,
+    fixed_range: Option<Duration>,
+) -> String {
+    let from = match fixed_range {
+        Some(window) => {
+            let seconds = window.as_nanos().div_ceil(1_000_000_000);
+            format!("greatest(toInt64({{from:UInt32}}) - {seconds}, 0)")
+        }
+        None => "{query_from:UInt32}".to_owned(),
+    };
     let mut terms = vec![
         "ProjectId = {project:String}".to_owned(),
-        "TimeUnix >= toDateTime({query_from:UInt32})".to_owned(),
+        format!("TimeUnix >= toDateTime({from})"),
         "TimeUnix <= toDateTime({to:UInt32})".to_owned(),
     ];
     match markers {

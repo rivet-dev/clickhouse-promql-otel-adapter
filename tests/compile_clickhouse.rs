@@ -59,6 +59,17 @@ async fn run_window(
     from: u32,
     to: u32,
 ) -> anyhow::Result<Vec<Json>> {
+    run_at_step(store, sql, project, from, to, STEP).await
+}
+
+async fn run_at_step(
+    store: &Store,
+    sql: &str,
+    project: &str,
+    from: u32,
+    to: u32,
+    step: u32,
+) -> anyhow::Result<Vec<Json>> {
     let body = store
         .query(
             &format!("{sql}\nFORMAT JSONEachRow"),
@@ -67,8 +78,8 @@ async fn run_window(
                 ("param_project", project.to_owned()),
                 ("param_from", from.to_string()),
                 ("param_to", to.to_string()),
-                ("param_query_from", (from - STEP - 300).to_string()),
-                ("param_step", STEP.to_string()),
+                ("param_query_from", (from - step - 300).to_string()),
+                ("param_step", step.to_string()),
             ],
         )
         .await?;
@@ -126,8 +137,8 @@ async fn compiled_leaves_read_one_project() {
         )
         .await;
 
-        // A counter's growth per step, per second, with the reset at 180s
-        // counting the whole post-reset value.
+        // A five-minute rate includes each increment in the trailing window,
+        // with the reset at 180s counting the whole post-reset value.
         let rate = plan(r#"rate(a_total{rivet_project="$project", pod=~"$host"}[5m])"#);
         let rows = run(&store, &rate.leaves[0].sql, "a").await.unwrap();
         let values = rows
@@ -139,8 +150,9 @@ async fn compiled_leaves_read_one_project() {
             vec![
                 (u64::from(FROM), 1.0),
                 (u64::from(FROM + 60), 1.0),
-                (u64::from(FROM + 120), 0.5),
-                (u64::from(FROM + 180), 1.0),
+                (u64::from(FROM + 120), 150.0 / 180.0),
+                (u64::from(FROM + 180), 210.0 / 240.0),
+                (u64::from(FROM + 240), 150.0 / 180.0),
             ]
         );
         assert_eq!(rows[0]["labels"]["pod"], "p1");
@@ -174,7 +186,7 @@ async fn compiled_leaves_read_one_project() {
             );
         }
 
-        let buckets = plan("histogram_quantile(0.5, rate(h_bucket[1m]))");
+        let buckets = plan("histogram_quantile(0.5, rate(h_bucket[$__rate_interval]))");
         let rows = run(&store, &buckets.leaves[0].sql, "a").await.unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["counts"], serde_json::json!([1, 2, 1]));
@@ -250,7 +262,7 @@ async fn leaves_skip_staleness_markers() {
         )
         .await;
 
-        let increase = plan("increase(a_total[1m])");
+        let increase = plan("increase(a_total[$__rate_interval])");
         let rows = run(&store, &increase.leaves[0].sql, "a").await.unwrap();
         let values = rows
             .iter()
@@ -312,7 +324,7 @@ async fn counters_returning_after_the_lookback_start_without_growth() {
         )
         .await;
 
-        let increase = plan("increase(a_total[1m])");
+        let increase = plan("increase(a_total[$__rate_interval])");
         let rows = run(&store, &increase.leaves[0].sql, "a").await.unwrap();
         let values = rows
             .iter()
@@ -323,7 +335,7 @@ async fn counters_returning_after_the_lookback_start_without_growth() {
             vec![(u64::from(FROM + 180), 0.0), (u64::from(FROM + 240), 3.0)]
         );
 
-        let buckets = plan("histogram_quantile(0.5, rate(h_bucket[1m]))");
+        let buckets = plan("histogram_quantile(0.5, rate(h_bucket[$__rate_interval]))");
         let rows = run(&store, &buckets.leaves[0].sql, "a").await.unwrap();
         let counts = rows
             .iter()
@@ -403,14 +415,16 @@ async fn grouped_histograms_count_groups_toward_the_series_limit() {
         )
         .await;
 
-        let raw = plan("histogram_quantile(0.5, rate(h_bucket[1m]))");
+        let raw = plan("histogram_quantile(0.5, rate(h_bucket[$__rate_interval]))");
         let error = run(&store, &raw.leaves[0].sql, "a")
             .await
             .unwrap_err()
             .to_string();
         assert!(error.contains(SERIES_LIMIT_ERROR), "{error}");
 
-        let grouped = plan("histogram_quantile(0.5, sum by (le, phase) (rate(h_bucket[1m])))");
+        let grouped = plan(
+            "histogram_quantile(0.5, sum by (le, phase) (rate(h_bucket[$__rate_interval])))",
+        );
         assert_eq!(grouped.leaves.len(), 1);
         assert_eq!(
             serde_json::to_value(&grouped.tree).unwrap(),
@@ -494,8 +508,8 @@ async fn aggregations_over_a_selector_run_in_the_leaf() {
             ("min by (role) (g)", "role", vec![("", t, 4.0), ("engine", t, 5.0), ("runner", t, 1.0)]),
             ("sum(g)", "role", vec![("", t, 17.0)]),
             ("max by (job) ((g))", "job", vec![("engine", t, 7.0)]),
-            ("sum by (role) (rate(a_total[1m]))", "role", vec![("engine", t, 3.0), ("runner", t, 0.5)]),
-            ("count(rate(a_total[1m]))", "role", vec![("", t, 3.0)]),
+            ("sum by (role) (rate(a_total[2m]))", "role", vec![("engine", t, 3.0), ("runner", t, 0.5)]),
+            ("count(rate(a_total[2m]))", "role", vec![("", t, 3.0)]),
         ] {
             let compiled = plan(expr);
             assert_eq!(compiled.leaves.len(), 1, "{expr}");
@@ -567,7 +581,11 @@ async fn growth_counts_a_reset_inside_a_step() {
             (u64::from(FROM + 60), 18.0),
             (u64::from(FROM + 120), 17.0),
         ];
-        for expr in ["increase(a_total[1m])", "sum(increase(a_total[1m]))", "increase(h_count[1m])"] {
+        for expr in [
+            "increase(a_total[$__rate_interval])",
+            "sum(increase(a_total[$__rate_interval]))",
+            "increase(h_count[$__rate_interval])",
+        ] {
             let rows = run(&store, &plan(expr).leaves[0].sql, "a").await.unwrap();
             let values = rows
                 .iter()
@@ -576,7 +594,7 @@ async fn growth_counts_a_reset_inside_a_step() {
             assert_eq!(values, expected, "{expr}");
         }
 
-        let buckets = plan("histogram_quantile(0.5, rate(h_bucket[1m]))");
+        let buckets = plan("histogram_quantile(0.5, rate(h_bucket[$__rate_interval]))");
         let rows = run(&store, &buckets.leaves[0].sql, "a").await.unwrap();
         let counts = rows
             .iter()
@@ -586,10 +604,153 @@ async fn growth_counts_a_reset_inside_a_step() {
             counts,
             vec![
                 (u64::from(FROM), serde_json::json!([10, 0])),
-                (u64::from(FROM + 60), serde_json::json!([18, 0])),
+                (u64::from(FROM + 60), serde_json::json!([18, 1])),
                 (u64::from(FROM + 120), serde_json::json!([17, 0])),
             ]
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn counter_rates_keep_all_resets_at_wider_steps() {
+    common::empty_database_test(false, |store| async move {
+        add_project_column(&store).await;
+        let samples = (0..=40).map(|i| (FROM - 300 + i * 15, (i % 4 + 1) * 60));
+        let counters = samples
+            .clone()
+            .map(|(seconds, value)| counter_row("a", "p1", seconds, f64::from(value)))
+            .collect::<Vec<_>>();
+        insert(
+            &store,
+            "otel_metrics_sum",
+            "ProjectId, ResourceAttributes, MetricName, Attributes, TimeUnix, Value, IsMonotonic, AggregationTemporality",
+            &counters,
+        )
+        .await;
+        let histogram_counts = samples
+            .map(|(seconds, value)| {
+                format!("('a', map('service.instance.id', 'p1'), 'h', map('pod', 'p1'), toDateTime({seconds}), {value})")
+            })
+            .collect::<Vec<_>>();
+        insert(
+            &store,
+            "otel_metrics_histogram",
+            "ProjectId, ResourceAttributes, MetricName, Attributes, TimeUnix, Count",
+            &histogram_counts,
+        )
+        .await;
+
+        for expr in [
+            "sum(rate(a_total[5m]))",
+            "sum(rate(h_count[5m]))",
+            "sum(rate(a_total[$__rate_interval]))",
+            "sum(rate(h_count[$__rate_interval]))",
+        ] {
+            let compiled = plan(expr);
+            let sql = &compiled.leaves[0].sql;
+            for step in [60, 300] {
+                let rows = run_at_step(&store, sql, "a", FROM, FROM + 300, step)
+                    .await
+                    .unwrap();
+                let rates: Vec<_> = rows
+                    .iter()
+                    .filter(|row| row["t"].as_u64().unwrap() > u64::from(FROM))
+                    .map(|row| row["value"].as_f64().unwrap())
+                    .collect();
+                assert_eq!(
+                    rates,
+                    vec![4.0; (300 / step) as usize],
+                    "{expr}, step {step}"
+                );
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn fixed_counter_windows_ignore_growth_before_the_window() {
+    common::empty_database_test(false, |store| async move {
+        add_project_column(&store).await;
+        insert(
+            &store,
+            "otel_metrics_sum",
+            "ProjectId, ResourceAttributes, MetricName, Attributes, TimeUnix, Value, IsMonotonic, AggregationTemporality",
+            &[
+                counter_row("a", "p1", FROM - 180, 0.0),
+                counter_row("a", "p1", FROM - 60, 300.0),
+                counter_row("a", "p1", FROM - 10, 600.0),
+            ],
+        )
+        .await;
+        insert(
+            &store,
+            "otel_metrics_histogram",
+            "ProjectId, ResourceAttributes, MetricName, Attributes, TimeUnix, Count, BucketCounts, ExplicitBounds",
+            &[
+                format!("('a', map('service.instance.id', 'p1'), 'h', map('pod', 'p1'), toDateTime({}), 0, [0, 0], [1])", FROM - 180),
+                format!("('a', map('service.instance.id', 'p1'), 'h', map('pod', 'p1'), toDateTime({}), 300, [300, 0], [1])", FROM - 60),
+                format!("('a', map('service.instance.id', 'p1'), 'h', map('pod', 'p1'), toDateTime({}), 600, [600, 0], [1])", FROM - 10),
+            ],
+        )
+        .await;
+        for expr in [
+            "rate(a_total[1m])",
+            "increase(a_total[1m])",
+            "histogram_quantile(0.99, sum by (le) (rate(h_bucket[1m])))",
+        ] {
+            let rows = run_window(&store, &plan(expr).leaves[0].sql, "a", FROM, FROM)
+                .await
+                .unwrap();
+            assert!(rows.is_empty(), "{expr}: {rows:?}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn fixed_histogram_rates_weight_workers_by_their_observed_span() {
+    common::empty_database_test(false, |store| async move {
+        add_project_column(&store).await;
+        let long_start = FROM - 450;
+        let short_start = FROM - 15;
+        insert(
+            &store,
+            "otel_metrics_histogram",
+            "ProjectId, ResourceAttributes, MetricName, Attributes, TimeUnix, Count, BucketCounts, ExplicitBounds",
+            &[
+                format!("('a', map('service.instance.id', 'p1'), 'h', map(), toDateTime({long_start}), 0, [0, 0], [1])"),
+                format!("('a', map('service.instance.id', 'p1'), 'h', map(), toDateTime({FROM}), 450, [450, 0], [1])"),
+                format!("('a', map('service.instance.id', 'p2'), 'h', map(), toDateTime({short_start}), 0, [0, 0], [1])"),
+                format!("('a', map('service.instance.id', 'p2'), 'h', map(), toDateTime({FROM}), 300, [0, 300], [1])"),
+            ],
+        )
+        .await;
+
+        for (function, expected) in [("rate", [1.0, 20.0]), ("increase", [450.0, 300.0])] {
+            let expr = format!("histogram_quantile(0.5, sum by (le) ({function}(h_bucket[10m])))");
+            let compiled = plan(&expr);
+            let count = plan(&format!("sum({function}(h_count[10m]))"));
+            for step in [60, 300] {
+                let rows = run_at_step(&store, &compiled.leaves[0].sql, "a", FROM, FROM, step)
+                    .await
+                    .unwrap();
+                assert_eq!(rows.len(), 1, "{expr}, step {step}");
+                let counts = rows[0]["counts"].as_array().unwrap();
+                let counts: Vec<_> = counts.iter().map(|n| n.as_f64().unwrap()).collect();
+                assert_eq!(counts, expected, "{expr}, step {step}");
+
+                let rows = run_at_step(&store, &count.leaves[0].sql, "a", FROM, FROM, step)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    gauge_values(&rows),
+                    vec![(u64::from(FROM), expected.iter().sum())],
+                    "{function}, step {step}",
+                );
+            }
+        }
     })
     .await;
 }
@@ -764,7 +925,7 @@ async fn series_from_two_jobs_on_one_instance_stay_apart() {
         );
         let rows = run(
             &store,
-            &plan("sum by (job) (rate(c_total[1m]))").leaves[0].sql,
+            &plan("sum by (job) (rate(c_total[2m]))").leaves[0].sql,
             "a",
         )
         .await
@@ -798,7 +959,7 @@ async fn grouped_buckets_tied_on_members_keep_one_layout() {
         )
         .await;
 
-        let compiled = plan("histogram_quantile(0.5, sum by (le, phase) (rate(h_bucket[1m])))");
+        let compiled = plan("histogram_quantile(0.5, sum by (le, phase) (rate(h_bucket[$__rate_interval])))");
         let rows = run(&store, &compiled.leaves[0].sql, "a").await.unwrap();
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0]["bounds"], serde_json::json!([1, 2]));
@@ -835,17 +996,17 @@ async fn count_and_sum_suffixes_read_plain_counters_and_histograms() {
 
         let t = u64::from(FROM);
         for (expr, expected) in [
-            ("rate(jobs_count[1m])", 2.0),
-            ("rate(h_count[1m])", 1.0),
-            ("sum(rate(h_count[1m]))", 1.0),
-            ("increase(h_sum[1m])", 30.0),
-            (r#"rate({__name__="h_count"}[1m])"#, 1.0),
+            ("rate(jobs_count[2m])", 2.0),
+            ("rate(h_count[2m])", 1.0),
+            ("sum(rate(h_count[2m]))", 1.0),
+            ("increase(h_sum[2m])", 30.0),
+            (r#"rate({__name__="h_count"}[2m])"#, 1.0),
         ] {
             let rows = run(&store, &plan(expr).leaves[0].sql, "a").await.unwrap();
             assert_eq!(gauge_values(&rows), vec![(t, expected)], "{expr}");
         }
 
-        let compiled = plan(r#"histogram_quantile(0.5, sum by (le) (rate({__name__="h_bucket"}[1m])))"#);
+        let compiled = plan(r#"histogram_quantile(0.5, sum by (le) (rate({__name__="h_bucket"}[$__rate_interval])))"#);
         let rows = run(&store, &compiled.leaves[0].sql, "a").await.unwrap();
         assert_eq!(rows[0]["counts"], serde_json::json!([20, 20, 20]));
     })
@@ -872,12 +1033,12 @@ async fn an_le_matcher_reads_one_cumulative_bucket() {
 
         let t = u64::from(FROM);
         for (expr, expected) in [
-            (r#"increase(h_bucket{le="0.1"}[1m])"#, vec![("p1".to_owned(), t, 20.0)]),
-            (r#"increase(h_bucket{le="1"}[1m])"#, vec![("p1".to_owned(), t, 40.0)]),
-            (r#"sum by (pod) (increase(h_bucket{le="1"}[1m]))"#, vec![("p1".to_owned(), t, 40.0)]),
-            (r#"increase(h_bucket{le="0.5"}[1m])"#, vec![("p2".to_owned(), t, 4.0)]),
+            (r#"increase(h_bucket{le="0.1"}[2m])"#, vec![("p1".to_owned(), t, 20.0)]),
+            (r#"increase(h_bucket{le="1"}[2m])"#, vec![("p1".to_owned(), t, 40.0)]),
+            (r#"sum by (pod) (increase(h_bucket{le="1"}[2m]))"#, vec![("p1".to_owned(), t, 40.0)]),
+            (r#"increase(h_bucket{le="0.5"}[2m])"#, vec![("p2".to_owned(), t, 4.0)]),
             (
-                r#"increase(h_bucket{le="+Inf"}[1m])"#,
+                r#"increase(h_bucket{le="+Inf"}[2m])"#,
                 vec![("p1".to_owned(), t, 60.0), ("p2".to_owned(), t, 9.0)],
             ),
         ] {
@@ -887,7 +1048,7 @@ async fn an_le_matcher_reads_one_cumulative_bucket() {
             assert_eq!(values, expected, "{expr}");
         }
 
-        let rows = run(&store, &plan(r#"increase(h_bucket{le="1"}[1m])"#).leaves[0].sql, "a")
+        let rows = run(&store, &plan(r#"increase(h_bucket{le="1"}[2m])"#).leaves[0].sql, "a")
             .await
             .unwrap();
         assert_eq!(rows[0]["labels"]["le"], "1");
@@ -948,7 +1109,7 @@ async fn grouping_by_name_keeps_a_selected_metric_name() {
             .await
             .unwrap();
         assert_eq!(rows[0]["labels"], serde_json::json!({ "__name__": "g", "pod": "p1" }));
-        let rows = run(&store, &plan("sum by (__name__) (rate(a_total[1m]))").leaves[0].sql, "a")
+        let rows = run(&store, &plan("sum by (__name__) (rate(a_total[2m]))").leaves[0].sql, "a")
             .await
             .unwrap();
         assert_eq!(rows[0]["labels"], serde_json::json!({}));
@@ -972,7 +1133,7 @@ async fn a_counter_renamed_between_total_forms_stays_one_series() {
         )
         .await;
 
-        let rows = run(&store, &plan("rate(r_total[1m])").leaves[0].sql, "a")
+        let rows = run(&store, &plan("rate(r_total[2m])").leaves[0].sql, "a")
             .await
             .unwrap();
         assert_eq!(gauge_values(&rows), vec![(u64::from(FROM), 1.0)]);

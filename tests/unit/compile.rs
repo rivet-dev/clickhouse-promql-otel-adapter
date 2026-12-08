@@ -81,8 +81,22 @@ fn plans_snapshot() {
 
 #[test]
 fn repeated_selectors_share_a_leaf() {
-    let plan = compiled(r#"sum(rate(a_total[1m])) / sum(rate(a_total[5m]))"#);
+    let plan = compiled("sum(rate(a_total[5m])) / sum(rate(a_total[5m]))");
     assert_eq!(plan.leaves.len(), 1);
+}
+
+#[test]
+fn fixed_counter_lookbacks_survive_compilation() {
+    let plan = compiled("sum(rate(a_total[1m])) / sum(rate(a_total[5m]))");
+    assert_eq!(plan.leaves.len(), 2);
+    for (leaf, seconds) in plan.leaves.iter().zip([60, 300]) {
+        assert!(
+            leaf.sql
+                .contains(&format!("toInt64({{from:UInt32}}) - {seconds}"))
+        );
+    }
+    let dynamic = compiled("rate(a_total[$__rate_interval])");
+    assert!(dynamic.leaves[0].sql.contains("{query_from:UInt32}"));
 }
 
 #[test]

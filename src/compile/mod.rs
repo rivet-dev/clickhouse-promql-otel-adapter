@@ -7,9 +7,9 @@
 //! everything) runs in its leaf, so the leaf returns one series per group.
 //! The other operators stay in the plan's tree, for the caller to evaluate
 //! over the leaf results.
-//! Exact Prometheus semantics are not a goal: ranges are ignored, and
-//! `rate`/`increase` are reset-aware growth per step bucket rather than
-//! extrapolated sliding windows.
+//! Counter functions use reset-aware growth over explicit ranges. Grafana's
+//! duration variables use the chart step. Growth uses observed increments
+//! with no extrapolation beyond the samples.
 //!
 //! Metric and label names match as the Prometheus receiver stores them: a
 //! counter under its scraped name, with or without `_total`, and a classic
@@ -28,15 +28,19 @@ use promql_parser::parser::{
 use serde::{Deserialize, Serialize};
 
 use sql::{Column, Grouping, Reading, Source, Table};
+use std::time::Duration;
+
 pub use sql::{MAX_SERIES_PER_LEAF, SERIES_LIMIT_ERROR, quote};
 
 /// The label whose matchers are removed: the cluster comes only from the
 /// leaf's `ProjectId` predicate.
 const PROJECT_LABEL: &str = "rivet_project";
 
-/// Grafana's duration variables. Every leaf buckets by the request step and
-/// ignores ranges, so any duration stands in for them inside a range.
+/// Grafana's duration variables use the request step when compiled.
 const DURATION_VARIABLES: [&str; 3] = ["__rate_interval", "__interval", "__range"];
+// A parser placeholder outside the range of the plan's Unix second parameters.
+const STEP_DURATION: &str = "4294967296s";
+const STEP_DURATION_SECONDS: u64 = u32::MAX as u64 + 1;
 
 /// Grafana's numeric interval variables. Their value depends on the request
 /// range or step, which a compiled plan does not know.
@@ -107,8 +111,9 @@ pub struct Leaf {
     /// A complete `SELECT`. Its placeholders are `{project:String}`,
     /// `{from:UInt32}`, `{to:UInt32}`, `{query_from:UInt32}` and
     /// `{step:UInt32}`. Rows are labelled by step end on the grid from
-    /// `{from}` through `{to}`, both inclusive. `{query_from}` must be at most
-    /// `{from} - {step} - 300` so the first step sees the sample before it.
+    /// `{from}` through `{to}`, both inclusive. Fixed counter windows include
+    /// their lookback before the first point. For step-based reads, bind
+    /// `{query_from}` to `{from} - max(step, 300)`.
     pub sql: String,
     pub shape: Shape,
     /// The selector's `offset`, which the caller subtracts from the window.
@@ -419,7 +424,7 @@ fn variable_value(
                 format!("${name} is supported only as a range duration"),
             ));
         }
-        return Ok("1m".to_owned());
+        return Ok(STEP_DURATION.to_owned());
     }
     if let Some(format) = reference.format.as_deref().filter(|f| *f != "raw") {
         return Err(CompileError::new(
@@ -738,7 +743,21 @@ impl Compiler {
     ) -> Result<(Node, Kind), CompileError> {
         if is_counter_function(name) {
             let per_second = name != "increase";
-            return self.selector(&matrix.vs, Read::Counter { per_second }, grouping);
+            let fixed_range = if matrix.range == Duration::from_secs(STEP_DURATION_SECONDS) {
+                None
+            } else if !matrix.range.is_zero() && matrix.range.as_secs() < STEP_DURATION_SECONDS {
+                Some(matrix.range)
+            } else {
+                return Err(CompileError::unsupported("counter range"));
+            };
+            return self.selector(
+                &matrix.vs,
+                Read::Counter {
+                    per_second,
+                    fixed_range,
+                },
+                grouping,
+            );
         }
         let reading = match name {
             "max_over_time" => Reading::Max,
@@ -780,7 +799,7 @@ impl Compiler {
                 ],
                 reading,
             ),
-            Read::Counter { per_second } if name.ends_with("_bucket") => {
+            Read::Counter { per_second, .. } if name.ends_with("_bucket") => {
                 match take_bucket_bound(&mut matchers)? {
                     Some(column) => (
                         vec![source(Table::Histogram, &name, column)],
@@ -789,18 +808,29 @@ impl Compiler {
                     None => counter_sources(&name, per_second),
                 }
             }
-            Read::Counter { per_second } => counter_sources(&name, per_second),
+            Read::Counter { per_second, .. } => counter_sources(&name, per_second),
         };
         let reads_histogram = sources.iter().any(|s| s.table == Table::Histogram);
         if reads_histogram && matchers.iter().any(|m| m.name == "le") {
             return Err(CompileError::unsupported("le matcher on a histogram"));
         }
         let (shape, kind) = match reading {
-            Reading::Buckets => (Shape::Buckets, Kind::Buckets),
+            Reading::Buckets { .. } => (Shape::Buckets, Kind::Buckets),
             _ => (Shape::Value, Kind::Value),
         };
+        let fixed_range = match read {
+            Read::Value(_) => None,
+            Read::Counter { fixed_range, .. } => fixed_range,
+        };
         let leaf = Leaf {
-            sql: sql::leaf(&sources, &matchers, &name, reading, grouping.as_ref()),
+            sql: sql::leaf(
+                &sources,
+                &matchers,
+                &name,
+                reading,
+                grouping.as_ref(),
+                fixed_range,
+            ),
             shape,
             offset_seconds,
         };
@@ -821,7 +851,10 @@ enum Read {
     /// Gauge or counter samples, read as they are.
     Value(Reading),
     /// Counter growth, from the tables the metric name may be stored in.
-    Counter { per_second: bool },
+    Counter {
+        per_second: bool,
+        fixed_range: Option<Duration>,
+    },
 }
 
 fn is_counter_function(name: &str) -> bool {
@@ -912,7 +945,7 @@ fn counter_sources(name: &str, per_second: bool) -> (Vec<Source>, Reading) {
     if name.ends_with("_bucket") {
         return (
             vec![source(Table::Histogram, name, Column::Value)],
-            Reading::Buckets,
+            Reading::Buckets { per_second },
         );
     }
     let histogram_column = if name.ends_with("_count") {
