@@ -321,7 +321,7 @@ Nonempty equality matchers and literal alternatives such as `tenant=~"alpha|beta
 |---|---|---|---|
 | `--host` | | `127.0.0.1` | Bind address (image: `0.0.0.0`) |
 | `--port` | | `9091` | HTTP port |
-| `--clickhouse-url` | `CLICKHOUSE_URL` | `http://127.0.0.1:18123` | |
+| `--clickhouse-url` | `CLICKHOUSE_URL` | `http://127.0.0.1:18123` | Comma-separated for replicas: queries rotate across them, and one whose connection fails goes to the next. |
 | `--database` | `CLICKHOUSE_DATABASE` | `otel` | |
 | `--username` | `CLICKHOUSE_USER` | `default` | |
 | `--password` | `CLICKHOUSE_PASSWORD` | | |
