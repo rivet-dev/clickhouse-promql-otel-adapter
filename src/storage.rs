@@ -12,7 +12,10 @@ use promql_parser::{
 use serde_json::Value as Json;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
@@ -293,7 +296,9 @@ impl std::error::Error for BackendError {}
 #[derive(Clone)]
 pub struct Store {
     pub client: reqwest::Client,
-    pub url: String,
+    /// ClickHouse replicas holding the same data. Queries rotate across them,
+    /// and a query whose connection fails moves to the next one.
+    pub urls: Arc<[String]>,
     pub database: String,
     pub username: String,
     pub password: String,
@@ -328,6 +333,7 @@ pub struct Store {
     dictionaries: Arc<[Mutex<DictionaryEntry>; 5]>,
     series_cache: Arc<std::sync::Mutex<CacheMap>>,
     skip_statistics: Arc<tokio::sync::OnceCell<bool>>,
+    next_url: Arc<AtomicUsize>,
 }
 #[derive(Default)]
 pub struct Loaded {
@@ -478,20 +484,32 @@ fn free_in_background(removed: Vec<CacheSlot>) {
     }
 }
 impl Store {
+    /// `url` is one ClickHouse URL, or several comma-separated replicas.
     pub fn new(url: String, database: String, username: String, password: String) -> Result<Self> {
         validate_identifier(&database)?;
+        let urls: Arc<[String]> = url
+            .split(',')
+            .map(|url| url.trim().to_owned())
+            .collect::<Vec<_>>()
+            .into();
+        if urls.iter().any(String::is_empty) {
+            bail!("CLICKHOUSE_URL has an empty entry: {url:?}");
+        }
         // ClickHouse closes idle HTTP connections after its keep_alive_timeout
         // (30 s by default). Dropping pooled connections first means a
         // dashboard refresh never reuses a socket the server just closed, and
         // keepalive probes keep the rest open through a NAT or load balancer.
+        // A replica that stops answering fails its connect within 1 s, so the
+        // query moves to the next replica instead of waiting out the timeout.
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(120))
+            .connect_timeout(Duration::from_secs(1))
             .pool_idle_timeout(Duration::from_secs(25))
             .tcp_keepalive(Duration::from_secs(10))
             .build()?;
         Ok(Self {
             client,
-            url,
+            urls,
             database,
             username,
             password,
@@ -506,7 +524,37 @@ impl Store {
             dictionaries: Arc::new(std::array::from_fn(|_| Mutex::new(None))),
             series_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             skip_statistics: Arc::new(tokio::sync::OnceCell::new()),
+            next_url: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    /// Sends a request built by `build` to the next replica in rotation. When
+    /// the connection itself fails or does not open within the connect
+    /// timeout, so the replica never received the query, it goes to the
+    /// replica after that one, once. A ClickHouse error or an execution
+    /// timeout is not retried: another replica would fail the same way, or
+    /// wait as long.
+    async fn send(
+        &self,
+        build: impl Fn(&str) -> reqwest::RequestBuilder,
+    ) -> reqwest::Result<reqwest::Response> {
+        let first = self.next_url.fetch_add(1, Ordering::Relaxed);
+        let url = &self.urls[first % self.urls.len()];
+        match build(url).send().await {
+            Err(error) if error.is_connect() && self.urls.len() > 1 => {
+                // The replica after this request's own, not the shared
+                // counter's next, which concurrent requests may have moved
+                // back onto the failed replica.
+                let next = &self.urls[(first + 1) % self.urls.len()];
+                tracing::warn!(
+                    failed = url,
+                    next,
+                    "ClickHouse replica unreachable; using the next one"
+                );
+                build(next).send().await
+            }
+            result => result,
+        }
     }
 
     /// Whether the server accepts `use_statistics=0`, asked once. With
@@ -518,12 +566,13 @@ impl Store {
     async fn skips_statistics(&self) -> bool {
         let probe = self.skip_statistics.get_or_try_init(|| async {
             let response = self
-                .client
-                .post(&self.url)
-                .basic_auth(&self.username, Some(&self.password))
-                .query(&[("use_statistics", "0")])
-                .body("SELECT 1")
-                .send()
+                .send(|url| {
+                    self.client
+                        .post(url)
+                        .basic_auth(&self.username, Some(&self.password))
+                        .query(&[("use_statistics", "0")])
+                        .body("SELECT 1")
+                })
                 .await
                 .context("ClickHouse request failed")?;
             if response.status().is_success() {
@@ -562,25 +611,33 @@ impl Store {
     async fn query_inner(&self, sql: &str, params: &[(&str, String)]) -> Result<Vec<u8>> {
         let skip_statistics = self.skips_statistics().await;
         let started = Instant::now();
-        let mut request = self
-            .client
-            .post(&self.url)
-            .basic_auth(&self.username, Some(&self.password))
-            .query(params)
-            .query(&[
-                ("cancel_http_readonly_queries_on_client_close", "1"),
-                ("max_execution_time", "120"),
-                ("enable_http_compression", "1"),
-            ]);
-        if skip_statistics {
-            request = request.query(&[("use_statistics", "0")]);
-        }
-        let mut response = request
-            .body(sql.to_owned())
-            .send()
+        let mut response = self
+            .send(|url| {
+                let request = self
+                    .client
+                    .post(url)
+                    .basic_auth(&self.username, Some(&self.password))
+                    .query(params)
+                    .query(&[
+                        ("cancel_http_readonly_queries_on_client_close", "1"),
+                        ("max_execution_time", "120"),
+                        ("enable_http_compression", "1"),
+                    ]);
+                let request = if skip_statistics {
+                    request.query(&[("use_statistics", "0")])
+                } else {
+                    request
+                };
+                request.body(sql.to_owned())
+            })
             .await
             .context("ClickHouse request failed")?;
         let headers_ms = started.elapsed().as_millis() as u64;
+        let replica = format!(
+            "{}:{}",
+            response.url().host_str().unwrap_or_default(),
+            response.url().port_or_known_default().unwrap_or_default()
+        );
         let status = response.status();
         let summary = Summary::from_headers(response.headers());
         if response
@@ -600,6 +657,7 @@ impl Store {
         // headers, which for a grouped sample query is the whole aggregation.
         // headers_ms minus it is the connection, request and queueing cost.
         tracing::debug!(
+            replica,
             headers_ms,
             clickhouse_ms = summary.elapsed_ms,
             read_rows = summary.read_rows,
@@ -713,7 +771,9 @@ impl Store {
         let mut cache = self.dictionaries[index].lock().await;
         let identity = format!(
             "{}\n{}\n{}\n{kind}",
-            self.url, self.username, self.max_bytes
+            self.urls.join(","),
+            self.username,
+            self.max_bytes
         );
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

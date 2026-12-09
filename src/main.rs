@@ -16,6 +16,7 @@ struct Config {
     host: String,
     #[arg(long, default_value_t = 9091)]
     port: u16,
+    /// ClickHouse URL, or comma-separated replicas that queries rotate across.
     #[arg(long, env = "CLICKHOUSE_URL", default_value = "http://127.0.0.1:18123")]
     clickhouse_url: String,
     #[arg(long, env = "CLICKHOUSE_DATABASE", default_value = "otel")]
